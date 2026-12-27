@@ -3,23 +3,41 @@ import { dirname, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { TokenSource, openBrowser as defaultOpenBrowser } from "./auth";
 import { issuerFromEnv } from "./discovery";
+import { VaultClient } from "./vault";
+import { redact } from "./redact";
 
 export type ServerEntry = { command: string; args: string[]; env: Record<string, string> };
 export type ClientTarget = { name: string; file: string; present: boolean };
 
-export function parseArgs(argv: string[]): { cmd: "setup" | "signin" | undefined; flags: Record<string, string> } {
-  const cmd = argv[0] === "setup" || argv[0] === "signin" ? argv[0] : undefined;
+const CMDS = ["setup", "signin", "put", "get", "rm", "list"] as const;
+type Cmd = (typeof CMDS)[number];
+
+export function parseArgs(argv: string[]): { cmd: Cmd | undefined; flags: Record<string, string>; name?: string } {
+  const cmd = CMDS.find((c) => c === argv[0]);
   const flags: Record<string, string> = {};
+  let name: string | undefined;
   const rest = cmd ? argv.slice(1) : argv;
   for (let i = 0; i < rest.length; i += 1) {
     const a = rest[i];
-    if (!a.startsWith("--")) continue;
+    if (!a.startsWith("--")) { if (cmd) name ??= a; continue; }
     const eq = a.indexOf("=");
     if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
     else { flags[a.slice(2)] = rest[i + 1] ?? ""; i += 1; }
   }
   if (flags["login-token"] && flags["login-token"] !== "access" && flags["login-token"] !== "id") throw new Error("--login-token must be access or id");
-  return { cmd, flags };
+  return { cmd, flags, ...(name === undefined ? {} : { name }) };
+}
+
+/** Same rule as the VS Code "Store a secret" command: the name becomes an env var name. */
+export function validName(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+}
+
+/** The new .env.vault body with `line` appended, or undefined when its variable is already defined. */
+export function withEnvLine(existing: string, line: string): string | undefined {
+  const prefix = line.slice(0, line.indexOf("=") + 1);
+  if (existing.split("\n").some((l) => l.startsWith(prefix))) return undefined;
+  return `${existing}${existing && !existing.endsWith("\n") ? "\n" : ""}${line}\n`;
 }
 
 /** Merge our entry into an mcpServers file body. Other servers are preserved; ours is replaced. */
@@ -91,15 +109,12 @@ async function setup(flags: Record<string, string>): Promise<number> {
   return 0;
 }
 
-/** `node broker.js signin` with the same flags: browser sign-in from a terminal so the first IDE use is silent. */
-async function signin(flags: Record<string, string>): Promise<number> {
+/** TokenSource from flags or env; undefined when the issuer or client id is missing. */
+function tokenSource(flags: Record<string, string>): { issuer: string; ts: TokenSource } | undefined {
   let issuer: string | undefined;
-  try { issuer = flags.issuer ? flags.issuer.replace(/\/$/, "") : issuerFromEnv(); } catch { /* reported below */ }
+  try { issuer = flags.issuer ? flags.issuer.replace(/\/$/, "") : issuerFromEnv(); } catch { /* reported by the caller */ }
   const clientId = flags["client-id"] ?? process.env.OIDC_CLIENT_ID ?? process.env.VERIFY_CLIENT_ID;
-  if (!issuer || !clientId) {
-    console.log("signin needs --issuer <url> and --client-id <id> (or OIDC_ISSUER / OIDC_CLIENT_ID)");
-    return 1;
-  }
+  if (!issuer || !clientId) return undefined;
   const ts = new TokenSource({
     issuer,
     clientId,
@@ -109,15 +124,115 @@ async function signin(flags: Record<string, string>): Promise<number> {
     loginToken: (flags["login-token"] ?? process.env.OIDC_LOGIN_TOKEN) === "id" ? "id" : "access",
     openBrowser: (url) => { console.log(`Open this URL if no browser appeared: ${url}`); defaultOpenBrowser(url); },
   });
+  return { issuer, ts };
+}
+
+/** `node broker.js signin` with the same flags: browser sign-in from a terminal so the first IDE use is silent. */
+async function signin(flags: Record<string, string>): Promise<number> {
+  const t = tokenSource(flags);
+  if (!t) {
+    console.log("signin needs --issuer <url> and --client-id <id> (or OIDC_ISSUER / OIDC_CLIENT_ID)");
+    return 1;
+  }
+  const { issuer, ts } = t;
   if (await ts.currentLoginToken()) { console.log(`Already signed in to ${issuer} (refresh token in the keychain).`); return 0; }
   await ts.signInInteractive();
   console.log(`Signed in to ${issuer}.${process.platform === "darwin" ? " The refresh token is in the keychain if the provider issued one (Okta needs the offline_access scope)." : " Nothing is persisted on this platform; sign in again after each broker start."}`);
   return 0;
 }
 
-export async function runCli(argv: string[]): Promise<number> {
-  const { cmd, flags } = parseArgs(argv);
+/** Reads one line from the terminal in raw mode; hidden means nothing is echoed. */
+function readLine(prompt: string, hidden = false): Promise<string> {
+  const { stdin, stdout } = process;
+  return new Promise((done, fail) => {
+    let buf = "";
+    const end = (err?: Error) => {
+      stdin.off("data", onData);
+      stdin.setRawMode(false);
+      stdin.pause();
+      stdout.write("\n");
+      if (err) fail(err); else done(buf);
+    };
+    const onData = (chunk: string) => {
+      if (chunk.startsWith("\x1b")) return;   // arrow and function keys
+      const chars = [...chunk];
+      for (const [i, c] of chars.entries()) {
+        if (c === "\x03") return end(new Error("cancelled"));
+        // shortcut: single-line values only, add a --file flag when a PEM or JSON key is needed
+        if (c === "\r" || c === "\n") return end(/[^\r\n]/.test(chars.slice(i).join("")) ? new Error("multi-line input is not supported") : undefined);
+        if (c === "\x7f" || c === "\b") {
+          if (buf && !hidden) stdout.write("\b \b");
+          buf = [...buf].slice(0, -1).join("");
+        } else if (c >= " " || c === "\t") {
+          buf += c;
+          if (!hidden) stdout.write(c);
+        }
+      }
+    };
+    stdin.setRawMode(true);   // before the prompt, so early typing is never echoed
+    stdin.setEncoding("utf8");
+    stdin.on("data", onData);
+    stdin.resume();
+    stdout.write(prompt);
+  });
+}
+
+/** `put|get|rm|list`: the signed-in person's own secrets under dev/users/<sub>/. Never prints a value. */
+async function secrets(cmd: "put" | "get" | "rm" | "list", flags: Record<string, string>, name: string | undefined, isTTY: boolean): Promise<number> {
+  if ((cmd === "put" || cmd === "rm") && !isTTY) { console.log(`${cmd} needs a terminal: run it yourself. Agents use the vault_run tool and never handle a value.`); return 1; }
+  if ((cmd === "get" || cmd === "rm") && !name) { console.log(`${cmd} needs a secret name: ${cmd} NAME`); return 1; }
+  const badName = "Secret names are letters, digits and _ only, not starting with a digit.";
+  if (name !== undefined && !validName(name)) { console.log(badName); return 1; }   // also keeps ../ out of the Vault path
+  const t = tokenSource(flags);
+  const addr = flags["vault-addr"] ?? process.env.VAULT_ADDR;
+  if (!t || !addr) { console.log(`${cmd} needs --issuer, --client-id and --vault-addr (or OIDC_ISSUER, OIDC_CLIENT_ID, VAULT_ADDR)`); return 1; }
+  let value = "";
+  try {
+    if (!(await t.ts.currentLoginToken())) await t.ts.signInInteractive();
+    const vault = new VaultClient({
+      addr,
+      jwtMount: flags["vault-mount"] ?? process.env.VAULT_JWT_MOUNT ?? "verify-dev",
+      jwtRole: process.env.VAULT_JWT_ROLE ?? "developer",
+      namespace: flags["vault-namespace"] || process.env.VAULT_NAMESPACE || undefined,
+      getSubjectJwt: async () => {
+        const jwt = await t.ts.currentLoginToken();
+        if (!jwt) throw new Error("Not signed in. Run signin first.");
+        return jwt;
+      },
+    });
+    if (cmd === "list") {
+      console.log((await vault.listUserSecrets()).join("\n") || "(none)");
+    } else if (cmd === "get") {
+      const info = await vault.userSecretInfo(name!);
+      console.log(`name: ${name}\nversion: ${info.version}\nupdated: ${info.updated}\n${name!.toUpperCase()}=${info.ref}`);
+    } else if (cmd === "rm") {
+      if ((await readLine(`Type ${name} again to delete every version: `)) !== name) { console.log("Cancelled. Nothing deleted."); return 1; }
+      await vault.deleteUserSecret(name!);
+      console.log(`Deleted ${name}. Remove the ${name!.toUpperCase()}= line from .env.vault.`);
+    } else {
+      const key = name ?? (await readLine("Secret name (stored under your personal Vault path): "));
+      if (!validName(key)) { console.log(badName); return 1; }
+      value = await readLine(`Value for ${key}. It goes to Vault and is never shown to the agent: `, true);
+      if (!value) { console.log("Empty value. Nothing stored."); return 1; }
+      const line = `${key.toUpperCase()}=${await vault.putUserSecret(key, value)}`;
+      let copied = false;
+      // shortcut: clipboard on macOS only, add xclip/clip.exe when someone runs this elsewhere
+      if (process.platform === "darwin") try { execFileSync("pbcopy", { input: line }); copied = true; } catch { /* the line is printed below */ }
+      console.log(`Stored in Vault.${copied ? " A .env.vault line was copied to the clipboard:" : " The .env.vault line:"} ${line}`);
+      const next = existsSync(".env.vault") ? withEnvLine(readFileSync(".env.vault", "utf8"), line) : undefined;
+      if (next !== undefined) { writeFileSync(".env.vault", next); console.log("Added it to .env.vault in this folder."); }
+    }
+    return 0;
+  } catch (e) {
+    console.log(redact((e as Error).message, [value]));   // an error page could echo the request body
+    return 1;
+  }
+}
+
+export async function runCli(argv: string[], isTTY = !!process.stdin.isTTY): Promise<number> {
+  const { cmd, flags, name } = parseArgs(argv);
   if (cmd === "setup") return setup(flags);
   if (cmd === "signin") return signin(flags);
+  if (cmd) return secrets(cmd, flags, name, isTTY);
   return -1;   // not a CLI invocation: start the MCP server
 }

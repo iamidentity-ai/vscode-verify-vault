@@ -4,6 +4,14 @@ export type Reader = { read(ref: VaultRef): Promise<string> };
 export type ReportRow = { name: string; source: string; ok: boolean; error?: string };
 export type Resolved = { env: Record<string, string>; secretValues: string[]; report: ReportRow[] };
 
+/** Keeps only the named entries, so a broken reference cannot block a command that never needed it. */
+export function pickEntries(entries: EnvEntry[], only?: string[]): EnvEntry[] {
+  if (!only?.length) return entries;
+  const missing = only.filter((n) => !entries.some((e) => e.name === n));
+  if (missing.length) throw new Error(`Not defined in the env file: ${missing.join(", ")}. It defines: ${entries.map((e) => e.name).join(", ") || "(nothing)"}`);
+  return entries.filter((e) => only.includes(e.name));
+}
+
 /** Resolves every entry; failures are reported per row, never thrown, and values never enter the report. */
 export async function resolveEntries(entries: EnvEntry[], reader: Reader): Promise<Resolved> {
   const env: Record<string, string> = {};

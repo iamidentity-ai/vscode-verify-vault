@@ -19,6 +19,15 @@ export function isExpired(jwt: string): boolean {
   } catch { return false; }
 }
 
+/** The next step for the failures an agent hits most, appended to the raw Vault error. */
+export function hintFor(status: number, path: string, detail: string): string {
+  if (status === 503 && /sealed/i.test(detail)) return " Vault is sealed. Ask the user to unseal it; never ask for or read an unseal key yourself.";
+  if (path.startsWith("auth/") || path.startsWith("sys/")) return "";
+  if (status === 404) return " Nothing is stored at this path. Do not guess another path: ask the user for the reference line (NAME=vault+kv2://...) of the secret, never its value. Secrets saved with the VS Code 'Store a secret in Vault' command live under secret/dev/users/<user id>/<NAME> with field 'value'.";
+  if (status === 403) return " The signed-in user's Vault policy does not allow this path.";
+  return "";
+}
+
 /**
  * Minimal Vault HTTP client. Authenticates by presenting the developer's IBM Verify JWT to a
  * standard `jwt` auth mount (auth/<jwtMount>/login), which yields a per-developer Vault token
@@ -33,22 +42,32 @@ export class VaultClient {
 
   constructor(private readonly cfg: VaultConfig) {}
 
-  private async api(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<any> {
-    const res = await fetch(`${this.cfg.addr.replace(/\/$/, "")}/v1/${path}`, {
-      method,
-      headers: {
-        ...(this.token ? { "x-vault-token": this.token } : {}),
-        ...(this.cfg.namespace ? { "x-vault-namespace": this.cfg.namespace } : {}),
-        "content-type": "application/json",
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
-    });
+  private async api(method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<any> {
+    const addr = this.cfg.addr.replace(/\/$/, "");
+    let res: Response;
+    try {
+      res = await fetch(`${addr}/v1/${path}`, {
+        method,
+        headers: {
+          ...(this.token ? { "x-vault-token": this.token } : {}),
+          ...(this.cfg.namespace ? { "x-vault-namespace": this.cfg.namespace } : {}),
+          "content-type": "application/json",
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (e) {
+      throw new Error(`Vault is not reachable at ${addr} (${(e as Error).message}). It is not running, or VAULT_ADDR is wrong. Ask the user to start Vault, then retry.`);
+    }
     const text = await res.text();
     let json: any = {};
     try { json = text ? JSON.parse(text) : {}; }
     catch { json = { errors: [`non-JSON body (proxy or gateway error page?): ${text.slice(0, 200)}`] }; }
-    if (!res.ok) throw new Error(`Vault ${method} ${path} -> ${res.status}: ${(json.errors ?? [text.slice(0, 200)]).join("; ")}`);
+    if (!res.ok) {
+      const detail = (json.errors ?? [text.slice(0, 200)]).join("; ");
+      // The "-> <status>" prefix is matched by withRelogin; keep it.
+      throw new Error(`Vault ${method} ${path} -> ${res.status}: ${detail}${hintFor(res.status, path, detail)}`);
+    }
     return json;
   }
 
@@ -88,6 +107,38 @@ export class VaultClient {
     const path = `dev/users/${subjectOf(await this.cfg.getSubjectJwt())}/${name}`;
     await this.withRelogin(() => this.api("POST", `secret/data/${path}`, { data: { value } }));
     return `vault+kv2://secret/${path}#value`;
+  }
+
+  private async userDir(): Promise<string> {
+    if (!this.token) await this.login();
+    return `dev/users/${subjectOf(await this.cfg.getSubjectJwt())}`;
+  }
+
+  async listUserSecrets(): Promise<string[]> {
+    const dir = await this.userDir();
+    try {
+      return (await this.withRelogin(() => this.api("GET", `secret/metadata/${dir}?list=true`))).data.keys;
+    } catch (e) {
+      if ((e as Error).message.includes("-> 404")) return [];   // Vault's answer for an empty folder
+      throw e;
+    }
+  }
+
+  async userSecretInfo(name: string): Promise<{ ref: string; version: number; updated: string }> {
+    const path = `${await this.userDir()}/${name}`;
+    try {
+      const { data } = await this.withRelogin(() => this.api("GET", `secret/metadata/${path}`));
+      return { ref: `vault+kv2://secret/${path}#value`, version: data.current_version, updated: data.updated_time };
+    } catch (e) {
+      if ((e as Error).message.includes("-> 404")) throw new Error(`Nothing is stored under the name ${name}.`);
+      throw e;
+    }
+  }
+
+  /** Removes every version and the metadata. */
+  async deleteUserSecret(name: string): Promise<void> {
+    const path = `${await this.userDir()}/${name}`;
+    await this.withRelogin(() => this.api("DELETE", `secret/metadata/${path}`));
   }
 
   /** Revokes every dynamic lease this client created. Best effort; TTL is the backstop. */

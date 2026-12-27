@@ -72,3 +72,38 @@ test("isExpired reads exp from the payload", () => {
   assert.equal(isExpired(jwt({ sub: "u1" })), false);
   assert.equal(isExpired("not-a-jwt"), false);
 });
+
+test("personal secret list, info and delete hit the metadata path", async () => {
+  const jwt = "x." + Buffer.from(JSON.stringify({ sub: "u1" })).toString("base64url") + ".y";
+  const client = new VaultClient({ addr: "https://vault.example", jwtMount: "verify-dev", jwtRole: "dev", getSubjectJwt: async () => jwt });
+  const base = "https://vault.example/v1/secret/metadata/dev/users/u1";
+  const calls: string[] = [];
+  let reply = { status: 200, body: {} as object };
+
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (url: any, init: any) => {
+      calls.push(`${init.method} ${url}`);
+      const r = String(url).includes("/auth/") ? { status: 200, body: { auth: { client_token: "t1" } } } : reply;
+      return { ok: r.status < 400, status: r.status, text: async () => JSON.stringify(r.body) } as Response;
+    }) as typeof fetch;
+
+    reply = { status: 200, body: { data: { keys: ["A", "B"] } } };
+    assert.deepEqual(await client.listUserSecrets(), ["A", "B"]);
+    assert.equal(calls.at(-1), `GET ${base}?list=true`);
+
+    reply = { status: 200, body: { data: { current_version: 3, updated_time: "2026-01-02T03:04:05Z" } } };
+    assert.deepEqual(await client.userSecretInfo("A"), { ref: "vault+kv2://secret/dev/users/u1/A#value", version: 3, updated: "2026-01-02T03:04:05Z" });
+    assert.equal(calls.at(-1), `GET ${base}/A`);
+
+    reply = { status: 200, body: {} };
+    await client.deleteUserSecret("A");
+    assert.equal(calls.at(-1), `DELETE ${base}/A`);
+
+    reply = { status: 404, body: { errors: [] } };
+    assert.deepEqual(await client.listUserSecrets(), []);
+    await assert.rejects(client.userSecretInfo("A"), /Nothing is stored under the name A/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

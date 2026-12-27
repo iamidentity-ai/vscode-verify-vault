@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mergeServerEntry, parseArgs, detectClients, runCli } from "../src/broker/cli";
+import { mergeServerEntry, parseArgs, detectClients, runCli, validName, withEnvLine } from "../src/broker/cli";
 
 const entry = { command: "node", args: ["/abs/broker.js"], env: { VAULT_ADDR: "https://v.example" } };
 
@@ -35,4 +35,26 @@ test("detectClients reports the four known clients with presence", () => {
   assert.deepEqual(targets.map((t) => t.name), ["bob", "claude-code", "cursor", "windsurf"]);
   assert.equal(targets[0].file, "/home/u/.bob/settings/mcp.json");
   assert.equal(targets.every((t) => t.present === false), true);
+});
+
+test("parseArgs returns the secret name for the secret subcommands", () => {
+  assert.deepEqual(parseArgs(["put", "FOO", "--vault-addr", "x"]), { cmd: "put", flags: { "vault-addr": "x" }, name: "FOO" });
+  assert.equal(parseArgs(["list"]).name, undefined);
+});
+
+test("validName follows the env var rule", () => {
+  assert.equal(validName("API_KEY"), true);
+  for (const bad of ["1x", "a-b", "", "../x"]) assert.equal(validName(bad), false);
+});
+
+test("withEnvLine appends once and keeps newlines right", () => {
+  const line = "FOO=vault+kv2://secret/dev/users/u1/FOO#value";
+  assert.equal(withEnvLine("A=1", line), `A=1\n${line}\n`);
+  assert.equal(withEnvLine("A=1\n", line), `A=1\n${line}\n`);
+  assert.equal(withEnvLine("A=1\nFOO=x\n", line), undefined);
+});
+
+test("put and rm refuse without a terminal", async () => {
+  assert.equal(await runCli(["put", "FOO"], false), 1);
+  assert.equal(await runCli(["rm", "FOO"], false), 1);
 });

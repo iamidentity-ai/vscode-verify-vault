@@ -71,7 +71,7 @@ JIRA_API_TOKEN=vault+kv2://secret/dev/shared/jira#api_token
 PORT=5177
 ```
 
-Personal values go under `secret/dev/users/<your sub>/...`; the VS Code command `IBM Verify Vault: Store a secret in Vault` writes one and copies the matching line for you.
+Personal values go under `secret/dev/users/<your sub>/...`; the VS Code command `IBM Verify Vault: Store a secret in Vault` writes one and copies the matching line for you. Outside VS Code, `node broker.js put` does the same from a terminal (see "Store, list and remove your own secrets").
 
 ## Using it while coding
 
@@ -94,8 +94,9 @@ If the agent ever asks you to paste a key, that is the moment to point it at `va
 1. `IBM Verify Vault: Sign in` runs OIDC authorization code + PKCE against the tenant as a public client. The callback is `vscode://ibm.verify-vault/callback`. Tokens live in VS Code SecretStorage (the OS keychain). The callback authority is the extension id (`publisher.name`), the same for every user; it changes only for VS Code Insiders (`vscode-insiders://`) or a republish under another publisher, which must then be added to the Verify app.
 2. VS Code starts `dist/broker.js` over stdio with the developer's Verify JWT in its environment.
 3. The broker logs in to Vault at `auth/verify-dev/login` (a standard `jwt` auth mount bound to the tenant issuer and the app's `vault-dev-broker` audience). Vault templates the `dev-secrets` policy on the developer's `sub`, so every read is attributed to that person in the Vault audit log.
-4. `vault_run` reads `.env.vault`, resolves `vault+kv2://mount/path#field` references, spawns the command with the values injected, makes a best-effort attempt to revoke any dynamic leases, and redacts any value that shows up in the output: no secret value is returned in a tool result. `vault_check` reports which references resolve.
-5. `IBM Verify Vault: Store a secret in Vault` moves a literal into the developer's personal path and copies the matching `.env.vault` line.
+4. `vault_run` reads `.env.vault`, resolves `vault+kv2://mount/path#field` references, spawns the command with the values injected, makes a best-effort attempt to revoke any dynamic leases, and redacts any value that shows up in the output: no secret value is returned in a tool result. `vault_check` reports which references resolve. Both take an optional `only` list of variable names, so a command gets just the secrets it needs and one broken reference does not block the rest.
+5. The broker sends its usage rules to the client as MCP server instructions, so an agent in any MCP client gets them without a rules file. The rules block above is still worth pasting for clients that ignore server instructions. Errors name the next step: Vault unreachable, Vault sealed, a path with nothing stored, a missing env file.
+6. `IBM Verify Vault: Store a secret in Vault` moves a literal into the developer's personal path and copies the matching `.env.vault` line.
 
 ## Quick VS Code install
 
@@ -130,6 +131,22 @@ node broker.js signin --issuer https://<tenant>/oauth2 --client-id <client id>  
 
 Build once instead of downloading: `npm install && npm run build`; the only file you need afterwards is `dist/broker.js`.
 
+### Store, list and remove your own secrets
+
+You type the name and the value yourself, in a terminal. No agent is involved and no value is printed, so a new key never passes through a chat.
+
+```bash
+node broker.js put [NAME]   # asks for the name, then the value (hidden), like the VS Code command. An existing name gets a new version
+node broker.js list         # names under your personal path
+node broker.js get NAME     # version, last update and the .env.vault line. Never the value
+node broker.js rm NAME      # asks you to type the name again, then deletes every version
+```
+
+- Settings come from the same flags as `signin` plus `--vault-addr` (also `--vault-mount`, `--vault-namespace`), or from `OIDC_ISSUER`, `OIDC_CLIENT_ID` and `VAULT_ADDR` in the environment. If you are not signed in, the browser opens first.
+- `put` copies the reference line to the clipboard (macOS) and prints it. It also adds the line to `./.env.vault` when that file exists. `rm` reminds you to delete the line.
+- `put` and `rm` refuse to run without a terminal, so an agent cannot use them. Agents use `vault_run`.
+- Names: letters, digits and underscores. Values: one line (no PEM or JSON files yet).
+
 ### Manual alternative
 
 Edit the client's `mcpServers` JSON by hand instead of running `setup`.
@@ -156,7 +173,62 @@ Claude Code:
 claude mcp add vault-dev-broker -e VAULT_ADDR=https://vault.example.com -- node /ABSOLUTE/PATH/vscode-verify-vault/dist/broker.js
 ```
 
+#### T3 Code
+
+Sign in once, and every agent thread T3 Code starts, on any project, can run commands with `vault_run` without a key in chat or a config file.
+
+Add the broker once to T3 Code's own MCP server list (Settings, Tools):
+
+```json
+{
+  "mcpServers": {
+    "vault-dev-broker": {
+      "command": "node",
+      "args": ["/ABSOLUTE/PATH/vscode-verify-vault/dist/broker.js"],
+      "env": {
+        "VAULT_ADDR": "https://vault.example.com",
+        "OIDC_ISSUER": "https://<tenant>/oauth2",
+        "OIDC_CLIENT_ID": "<client id>"
+      }
+    }
+  }
+}
+```
+
+These are two URLs and a public client id. No token or secret goes into T3 Code. T3 Code passes its list to the agents it starts. It is the same broker and the same five tools as every other client.
+
+| Provider in T3 Code | Status (checked 2026-12-26) |
+|---|---|
+| Claude | works. Also picks the broker up from Claude Code user scope (`claude mcp add --scope user ...`); with both registrations the tools appear once. |
+| Codex | works. The redaction check was not run there: Codex followed the broker's rule and declined to print the value. |
+| Antigravity | works, with one gap: the broker's usage rules are not loaded into the agent's context (it gets a pointer to them, not the text). Paste the rules block from "Using it while coding" into the project's instructions file. |
+| OpenCode, other agents that take T3 Code's list | untested |
+
+"Works" means: tools listed, `vault_check` resolved, `vault_run` ran in the thread's folder, and none of the broker's own settings reached the command. In the Claude and Antigravity threads a printed value, raw and base64, came back as `[redacted]`. In the Claude and Codex threads the broker's usage rules reached the agent.
+
+Storing a secret from T3 Code: do not ask in the chat box, because that hands the job to an agent. Add the four commands above as project actions (Settings, Projects, Actions, or `scripts` in `t3.json`), then run them from the command palette or the thread details panel. Each opens a T3 Code terminal where you type the name and the hidden value. Actions are per project.
+
+| Action name | Command |
+|---|---|
+| Vault: store or update a secret | `VAULT_ADDR=https://vault.example.com OIDC_ISSUER=https://<tenant>/oauth2 OIDC_CLIENT_ID=<client id> node /ABSOLUTE/PATH/broker.js put` |
+| Vault: list my secrets | the same, ending in `list` |
+| Vault: show a secret's details | `printf 'Secret name: '; read n;` then the same, ending in `get "$n"` |
+| Vault: remove a secret | `printf 'Secret name to remove: '; read n;` then the same, ending in `rm "$n"` |
+
+- Do not set `WORKSPACE_ROOT`. The broker runs in the thread's folder, and a fixed root would send every project to one folder.
+- Worktree threads: commit `.env.vault` (it holds references only). If the repo ignores `.env.*`, add `!.env.vault`.
+- Full access is T3 Code's default and runs `vault_run` with no approval prompt. Use Supervised on projects whose `.env.vault` reaches anything that matters. See [Where the guarantee stops](#where-the-guarantee-stops).
+- Sign-in opens the browser on the machine that runs the agents. If two threads ask to sign in at the same moment, the second reports the port is busy; ask it again.
+
 Cursor (`.cursor/mcp.json`) uses the same `mcpServers` shape as Bob.
+
+OpenCode 2.x: run this in the project folder (add `--global` for every project):
+
+```bash
+opencode mcp add --env VAULT_ADDR=https://vault.example.com --env OIDC_ISSUER=https://<tenant>/oauth2 --env OIDC_CLIENT_ID=<client id> vault-dev-broker -- node /ABSOLUTE/PATH/vscode-verify-vault/dist/broker.js
+```
+
+Then `opencode mcp list` should show `vault-dev-broker connected` (checked on 2.6.4; tool calls not yet tested there). Let OpenCode write the entry: 2.x stores it under `mcp.servers.<name>` and ignores the older `mcp.<name>` shape.
 
 First use: ask the agent to call `vault_signin`, finish in the browser, then `vault_check` on your `.env.vault`. Optional env: `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_SCOPES`, `OIDC_LOGIN_TOKEN` (`access` or `id`; default `access`), `OIDC_REDIRECT_HOST`, `OIDC_REDIRECT_PORT`, `VAULT_JWT_MOUNT`, `VAULT_JWT_ROLE`, `VAULT_NAMESPACE`, `WORKSPACE_ROOT` (defaults to the working directory). The broker discovers the token/authorize/revoke endpoints from `<issuer>/.well-known/openid-configuration`, so it works against any OIDC provider, not just IBM Verify; `OIDC_LOGIN_TOKEN=id` presents the ID token to Vault instead of the access token, for providers where the access token is not meant for a third party like Vault, either because it is scoped to the provider's own APIs (Entra, Auth0, Keycloak) or opaque to begin with (Okta's org-authorization-server tokens). The legacy `VERIFY_TENANT`/`VERIFY_CLIENT_ID`/`VERIFY_REDIRECT_HOST`/`VERIFY_REDIRECT_PORT` names are still read as fallbacks. Note: `VERIFY_TENANT` used to be the bare tenant host (for example `https://<tenant>.verify.ibm.com`); the OIDC issuer is that host plus `/oauth2`, and the broker normalizes a bare `VERIFY_TENANT` for you. A refresh token stored under the old bare-host key is migrated automatically on first use. Either `OIDC_ISSUER` (or the legacy `VERIFY_TENANT`) and `OIDC_CLIENT_ID` (or `VERIFY_CLIENT_ID`) must be set for the standalone broker to sign in; there is no built-in default tenant.
 

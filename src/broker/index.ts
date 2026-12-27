@@ -5,7 +5,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { resolve as resolvePath, sep } from "node:path";
 import { parseEnvFile, starterEnvFile } from "./envfile";
-import { resolveEntries } from "./resolve";
+import { pickEntries, resolveEntries } from "./resolve";
 import { redact, redactedTail } from "./redact";
 import { runCommand } from "./run";
 import { VaultClient, isExpired } from "./vault";
@@ -84,13 +84,29 @@ const workspace = resolvePath(process.env.WORKSPACE_ROOT ?? process.cwd());
 async function load(envFile: string) {
   const file = resolvePath(workspace, envFile);
   if (file !== workspace && !file.startsWith(workspace + sep)) throw new Error("envFile must be inside the workspace");
+  if (!existsSync(file)) throw new Error(`${envFile} does not exist in ${workspace}. Call vault_init to create it, or pass the right envFile.`);
   return parseEnvFile(await readFile(file, "utf8"));
 }
+
+// Sent to every MCP client at initialize, so the rules reach the agent without a per-harness rules file.
+const INSTRUCTIONS = `Secrets for this workspace live in HashiCorp Vault. The env file (default .env.vault) holds references only, one per line: NAME=vault+kv2://<mount>/<path>#<field>.
+
+Rules:
+- Never ask the user for a secret value, and never write one into a file, a shell variable or code. Never try to print or read one.
+- When a command needs a credential, run it with vault_run. The values exist in that command's environment only and are redacted from the output.
+- Pass \`only\` with the variable names the command needs, so it gets nothing else and an unrelated broken reference cannot block it.
+- vault_check shows which references resolve (names only). vault_init creates the env file or lists its variable names.
+
+When a tool fails:
+- "Not signed in": call vault_signin and tell the user to finish in the browser. This sign-in is separate from any editor sign-in.
+- Vault not reachable or sealed: ask the user to start or unseal it. Never ask for or read an unseal key or root token.
+- 404 on a reference: the path is wrong. Ask the user for the reference line of the secret, never the value.`;
 
 const text = (s: string) => ({ content: [{ type: "text" as const, text: s }] });
 const OUTPUT_TAIL = 8000;
 
-const server = new McpServer({ name: "vault-dev-broker", version: "0.3.4" });
+const server = new McpServer({ name: "vault-dev-broker", version: "0.3.4" }, { instructions: INSTRUCTIONS });
+const ONLY = z.array(z.string()).optional().describe("Variable names to resolve; omit for every variable in the file");
 
 const sleep = (ms: number) => new Promise<"pending">((r) => setTimeout(() => r("pending"), ms));
 
@@ -167,12 +183,12 @@ server.registerTool(
   "vault_check",
   {
     description: "Report which references in a .env.vault file resolve from HashiCorp Vault for the signed-in developer. Never returns secret values.",
-    inputSchema: { envFile: z.string().default(".env.vault").describe("Path relative to the workspace root") },
+    inputSchema: { envFile: z.string().default(".env.vault").describe("Path relative to the workspace root"), only: ONLY },
   },
-  async ({ envFile }) => {
+  async ({ envFile, only }) => {
     try {
       await subjectJwt();
-      const { report } = await resolveEntries(await load(envFile), vault);
+      const { report } = await resolveEntries(pickEntries(await load(envFile), only), vault);
       return text(redact(report.map((r) => `${r.ok ? "ok  " : "FAIL"} ${r.name} <- ${r.source}${r.error ? `: ${r.error}` : ""}`).join("\n") || "(empty file)", secretsNow()));
     } finally {
       await vault.revokeLeases();
@@ -187,16 +203,19 @@ server.registerTool(
     inputSchema: {
       command: z.string().describe("Shell command, run with /bin/sh -c in the workspace root"),
       envFile: z.string().default(".env.vault"),
+      only: ONLY,
       timeoutSeconds: z.number().int().min(1).max(600).default(120),
     },
   },
-  async ({ command, envFile, timeoutSeconds }) => {
+  async ({ command, envFile, only, timeoutSeconds }) => {
     try {
       await subjectJwt();
-      const { env, secretValues, report } = await resolveEntries(await load(envFile), vault);
+      const { env, secretValues, report } = await resolveEntries(pickEntries(await load(envFile), only), vault);
       const failed = report.filter((r) => !r.ok);
       if (failed.length) {
-        return { isError: true, ...text(redact(`Refusing to run: ${failed.length} reference(s) failed to resolve\n` + failed.map((f) => `${f.name} <- ${f.source}: ${f.error}`).join("\n"), secretsNow())) };
+        const ok = report.filter((r) => r.ok).map((r) => r.name);
+        const next = ok.length ? `\nIf the command does not need the failed variable(s), call vault_run again with only: ${JSON.stringify(ok)} (or a subset).` : "";
+        return { isError: true, ...text(redact(`Refusing to run: ${failed.length} reference(s) failed to resolve\n` + failed.map((f) => `${f.name} <- ${f.source}: ${f.error}`).join("\n") + next, secretsNow())) };
       }
       const r = await runCommand(command, env, workspace, timeoutSeconds * 1000);
       const secrets = [...secretValues, ...secretsNow()];
