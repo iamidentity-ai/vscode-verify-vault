@@ -9,23 +9,25 @@ import { redact } from "./redact";
 export type ServerEntry = { command: string; args: string[]; env: Record<string, string> };
 export type ClientTarget = { name: string; file: string; present: boolean };
 
-const CMDS = ["setup", "signin", "put", "get", "rm", "list"] as const;
+const CMDS = ["setup", "signin", "signout", "put", "get", "rm", "list"] as const;
 type Cmd = (typeof CMDS)[number];
 
-export function parseArgs(argv: string[]): { cmd: Cmd | undefined; flags: Record<string, string>; name?: string } {
+export function parseArgs(argv: string[]): { cmd: Cmd | undefined; flags: Record<string, string>; name?: string; extra?: true } {
   const cmd = CMDS.find((c) => c === argv[0]);
   const flags: Record<string, string> = {};
   let name: string | undefined;
+  let extra = false;
   const rest = cmd ? argv.slice(1) : argv;
   for (let i = 0; i < rest.length; i += 1) {
     const a = rest[i];
-    if (!a.startsWith("--")) { if (cmd) name ??= a; continue; }
+    if (!a.startsWith("--")) { if (cmd && name !== undefined) extra = true; if (cmd) name ??= a; continue; }
+    if (a === "--dialog") { flags.dialog = "1"; continue; }
     const eq = a.indexOf("=");
     if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
     else { flags[a.slice(2)] = rest[i + 1] ?? ""; i += 1; }
   }
   if (flags["login-token"] && flags["login-token"] !== "access" && flags["login-token"] !== "id") throw new Error("--login-token must be access or id");
-  return { cmd, flags, ...(name === undefined ? {} : { name }) };
+  return { cmd, flags, ...(name === undefined ? {} : { name }), ...(extra ? { extra: true as const } : {}) };
 }
 
 /** Same rule as the VS Code "Store a secret" command: the name becomes an env var name. */
@@ -141,11 +143,28 @@ async function signin(flags: Record<string, string>): Promise<number> {
   return 0;
 }
 
+async function signout(flags: Record<string, string>): Promise<number> {
+  const t = tokenSource(flags);
+  if (!t) { console.log("signout needs --issuer <url> and --client-id <id> (or OIDC_ISSUER / OIDC_CLIENT_ID)"); return 1; }
+  await t.ts.signOut();
+  console.log("Signed out. The refresh token is revoked and removed from the keychain. A broker that is already running keeps its access token until it expires (about an hour).");
+  return 0;
+}
+
 /** Reads one line from the terminal in raw mode; hidden means nothing is echoed. */
 function readLine(prompt: string, hidden = false): Promise<string> {
   const { stdin, stdout } = process;
   return new Promise((done, fail) => {
     let buf = "";
+    let over: Error | undefined;        // set once the line has ended
+    let finished = false;
+    let quiet: NodeJS.Timeout | undefined;
+    const finish = (err?: Error) => {
+      // A paste arrives in chunks: keep reading until it is quiet, so the rest never reaches the shell.
+      if (!finished) { finished = true; over = err; }
+      clearTimeout(quiet);
+      quiet = setTimeout(() => end(over), 200);
+    };
     const end = (err?: Error) => {
       stdin.off("data", onData);
       stdin.setRawMode(false);
@@ -154,12 +173,14 @@ function readLine(prompt: string, hidden = false): Promise<string> {
       if (err) fail(err); else done(buf);
     };
     const onData = (chunk: string) => {
+      const multi = new Error("Multi-line input is not supported here. Nothing stored.");
+      if (finished) { if (/[^\r\n]/.test(chunk)) over = multi; return finish(); }
       if (chunk.startsWith("\x1b")) return;   // arrow and function keys
       const chars = [...chunk];
       for (const [i, c] of chars.entries()) {
-        if (c === "\x03") return end(new Error("cancelled"));
-        // shortcut: single-line values only, add a --file flag when a PEM or JSON key is needed
-        if (c === "\r" || c === "\n") return end(/[^\r\n]/.test(chars.slice(i).join("")) ? new Error("multi-line input is not supported") : undefined);
+        if (c === "\x03") { clearTimeout(quiet); return end(new Error("cancelled")); }
+        // shortcut: single-line values only in the terminal, use `put --dialog` or add a --file flag for a PEM or JSON key
+        if (c === "\r" || c === "\n") return finish(/[^\r\n]/.test(chars.slice(i).join("")) ? multi : undefined);
         if (c === "\x7f" || c === "\b") {
           if (buf && !hidden) stdout.write("\b \b");
           buf = [...buf].slice(0, -1).join("");
@@ -177,9 +198,25 @@ function readLine(prompt: string, hidden = false): Promise<string> {
   });
 }
 
+/** macOS dialog box, so a value is typed outside any terminal or chat. Returns undefined on Cancel. */
+function dialog(prompt: string, hidden: boolean): string | undefined {
+  const script = `on run argv
+return text returned of (display dialog (item 1 of argv) default answer "" with title "Vault broker"${hidden ? " with hidden answer" : ""})
+end run`;
+  try { return execFileSync("osascript", ["-e", script, "--", prompt], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).replace(/\n$/, ""); }
+  catch { return undefined; }
+}
+
+function notice(text: string): void {
+  try { execFileSync("osascript", ["-e", 'on run argv\ndisplay dialog (item 1 of argv) with title "Vault broker" buttons {"OK"} default button 1 giving up after 20\nend run', "--", text], { stdio: "ignore" }); } catch { /* printed too */ }
+}
+
 /** `put|get|rm|list`: the signed-in person's own secrets under dev/users/<sub>/. Never prints a value. */
-async function secrets(cmd: "put" | "get" | "rm" | "list", flags: Record<string, string>, name: string | undefined, isTTY: boolean): Promise<number> {
-  if ((cmd === "put" || cmd === "rm") && !isTTY) { console.log(`${cmd} needs a terminal: run it yourself. Agents use the vault_run tool and never handle a value.`); return 1; }
+async function secrets(cmd: "put" | "get" | "rm" | "list", flags: Record<string, string>, name: string | undefined, isTTY: boolean, extra = false): Promise<number> {
+  if (extra) { console.log(`${cmd} takes one name and nothing else. Never put a value on the command line: if you just did, it is in your shell history, so rotate it.`); return 1; }
+  const boxes = cmd === "put" && !!flags.dialog && process.platform === "darwin";
+  const say = (text: string) => { console.log(text); if (boxes) notice(text); };
+  if ((cmd === "put" || cmd === "rm") && !isTTY && !boxes) { console.log(`${cmd} needs a terminal: run it yourself. Agents use the vault_run tool and never handle a value.`); return 1; }
   if ((cmd === "get" || cmd === "rm") && !name) { console.log(`${cmd} needs a secret name: ${cmd} NAME`); return 1; }
   const badName = "Secret names are letters, digits and _ only, not starting with a digit.";
   if (name !== undefined && !validName(name)) { console.log(badName); return 1; }   // also keeps ../ out of the Vault path
@@ -206,33 +243,43 @@ async function secrets(cmd: "put" | "get" | "rm" | "list", flags: Record<string,
       const info = await vault.userSecretInfo(name!);
       console.log(`name: ${name}\nversion: ${info.version}\nupdated: ${info.updated}\n${name!.toUpperCase()}=${info.ref}`);
     } else if (cmd === "rm") {
+      await vault.userSecretInfo(name!);   // Vault answers "deleted" for a name that was never there
       if ((await readLine(`Type ${name} again to delete every version: `)) !== name) { console.log("Cancelled. Nothing deleted."); return 1; }
       await vault.deleteUserSecret(name!);
       console.log(`Deleted ${name}. Remove the ${name!.toUpperCase()}= line from .env.vault.`);
     } else {
-      const key = name ?? (await readLine("Secret name (stored under your personal Vault path): "));
-      if (!validName(key)) { console.log(badName); return 1; }
-      value = await readLine(`Value for ${key}. It goes to Vault and is never shown to the agent: `, true);
-      if (!value) { console.log("Empty value. Nothing stored."); return 1; }
+      const ask = (prompt: string, hidden: boolean) => (boxes ? Promise.resolve(dialog(prompt, hidden)) : readLine(`${prompt}: `, hidden));
+      const key = name ?? (await ask("Secret name (stored under your personal Vault path)", false));
+      if (key === undefined) { console.log("Cancelled. Nothing stored."); return 1; }
+      if (!validName(key)) { say(badName); return 1; }
+      const typed = await ask(`Value for ${key}. It goes to Vault and is never shown to the agent`, true);
+      if (!typed) { say(typed === undefined ? "Cancelled. Nothing stored." : "Empty value. Nothing stored."); return 1; }
+      value = typed;
       const line = `${key.toUpperCase()}=${await vault.putUserSecret(key, value)}`;
       let copied = false;
       // shortcut: clipboard on macOS only, add xclip/clip.exe when someone runs this elsewhere
       if (process.platform === "darwin") try { execFileSync("pbcopy", { input: line }); copied = true; } catch { /* the line is printed below */ }
-      console.log(`Stored in Vault.${copied ? " A .env.vault line was copied to the clipboard:" : " The .env.vault line:"} ${line}`);
-      const next = existsSync(".env.vault") ? withEnvLine(readFileSync(".env.vault", "utf8"), line) : undefined;
-      if (next !== undefined) { writeFileSync(".env.vault", next); console.log("Added it to .env.vault in this folder."); }
+      let file = "";
+      if (existsSync(".env.vault")) {
+        const body = readFileSync(".env.vault", "utf8");
+        const next = withEnvLine(body, line);
+        if (next !== undefined) { writeFileSync(".env.vault", next); file = "\nAdded it to .env.vault in this folder."; }
+        else if (!body.split("\n").includes(line)) file = `\n${key.toUpperCase()} is already set to something else in .env.vault. Replace that line with the one above, or commands keep using the old value.`;
+      }
+      say(`Stored in Vault.${copied ? " A .env.vault line was copied to the clipboard:" : " The .env.vault line:"}\n${line}${file}`);
     }
     return 0;
   } catch (e) {
-    console.log(redact((e as Error).message, [value]));   // an error page could echo the request body
+    say(redact((e as Error).message, [value]));   // an error page could echo the request body
     return 1;
   }
 }
 
 export async function runCli(argv: string[], isTTY = !!process.stdin.isTTY): Promise<number> {
-  const { cmd, flags, name } = parseArgs(argv);
+  const { cmd, flags, name, extra } = parseArgs(argv);
   if (cmd === "setup") return setup(flags);
   if (cmd === "signin") return signin(flags);
-  if (cmd) return secrets(cmd, flags, name, isTTY);
+  if (cmd === "signout") return signout(flags);
+  if (cmd) return secrets(cmd, flags, name, isTTY, extra);
   return -1;   // not a CLI invocation: start the MCP server
 }

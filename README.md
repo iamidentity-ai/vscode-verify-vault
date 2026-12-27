@@ -140,12 +140,15 @@ node broker.js put [NAME]   # asks for the name, then the value (hidden), like t
 node broker.js list         # names under your personal path
 node broker.js get NAME     # version, last update and the .env.vault line. Never the value
 node broker.js rm NAME      # asks you to type the name again, then deletes every version
+node broker.js signout      # revokes the stored sign-in and removes it from the keychain
 ```
 
 - Settings come from the same flags as `signin` plus `--vault-addr` (also `--vault-mount`, `--vault-namespace`), or from `OIDC_ISSUER`, `OIDC_CLIENT_ID` and `VAULT_ADDR` in the environment. If you are not signed in, the browser opens first.
 - `put` copies the reference line to the clipboard (macOS) and prints it. It also adds the line to `./.env.vault` when that file exists. `rm` reminds you to delete the line.
-- `put` and `rm` refuse to run without a terminal, so an agent cannot use them. Agents use `vault_run`.
-- Names: letters, digits and underscores. Values: one line (no PEM or JSON files yet).
+- `put --dialog` (macOS) asks in two pop-up boxes instead of the terminal: the name, then the hidden value. Use it from an app launcher or a T3 Code action.
+- `put` and `rm` refuse to run without a terminal. That stops accidents and `echo secret | put`; it is not a barrier against an agent that already has your shell.
+- Names: letters, digits and underscores. Values: one line. A multi-line paste (a PEM or JSON key) is refused and nothing is stored.
+- `rm` is permanent: it deletes every version.
 
 ### Manual alternative
 
@@ -206,11 +209,11 @@ These are two URLs and a public client id. No token or secret goes into T3 Code.
 
 "Works" means: tools listed, `vault_check` resolved, `vault_run` ran in the thread's folder, and none of the broker's own settings reached the command. In the Claude and Antigravity threads a printed value, raw and base64, came back as `[redacted]`. In the Claude and Codex threads the broker's usage rules reached the agent.
 
-Storing a secret from T3 Code: do not ask in the chat box, because that hands the job to an agent. Add the four commands above as project actions (Settings, Projects, Actions, or `scripts` in `t3.json`), then run them from the command palette or the thread details panel. Each opens a T3 Code terminal where you type the name and the hidden value. Actions are per project.
+Storing a secret from T3 Code: do not ask in the chat box, because that hands the job to an agent. Add the four commands above as project actions (Settings, Projects, Actions, or `scripts` in `t3.json`). Then open a thread and click the wrench row in the thread details panel on the right; the arrow at its end lists the other actions. On macOS the store action opens two boxes, one for the name and one for the hidden value, then confirms. Actions are per project, and T3 Code (0.1.18) does not list them in its command palette. For a keyboard shortcut, give the action one in its settings, or add `{ "key": "mod+alt+v", "command": "script.vault-put.run", "when": "!terminalFocus" }` to T3 Code's `keybindings.json`.
 
 | Action name | Command |
 |---|---|
-| Vault: store or update a secret | `VAULT_ADDR=https://vault.example.com OIDC_ISSUER=https://<tenant>/oauth2 OIDC_CLIENT_ID=<client id> node /ABSOLUTE/PATH/broker.js put` |
+| Vault: store or update a secret | `VAULT_ADDR=https://vault.example.com OIDC_ISSUER=https://<tenant>/oauth2 OIDC_CLIENT_ID=<client id> node /ABSOLUTE/PATH/broker.js put --dialog` |
 | Vault: list my secrets | the same, ending in `list` |
 | Vault: show a secret's details | `printf 'Secret name: '; read n;` then the same, ending in `get "$n"` |
 | Vault: remove a secret | `printf 'Secret name to remove: '; read n;` then the same, ending in `rm "$n"` |

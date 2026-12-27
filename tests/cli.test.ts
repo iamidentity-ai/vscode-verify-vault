@@ -58,3 +58,10 @@ test("put and rm refuse without a terminal", async () => {
   assert.equal(await runCli(["put", "FOO"], false), 1);
   assert.equal(await runCli(["rm", "FOO"], false), 1);
 });
+
+test("a second bare word is refused, so a value never rides on the command line", async () => {
+  assert.equal(parseArgs(["put", "API_KEY", "oops"]).extra, true);
+  assert.equal(parseArgs(["put", "API_KEY", "--dialog"]).extra, undefined);
+  assert.equal(parseArgs(["put", "--dialog"]).flags.dialog, "1");
+  assert.equal(await runCli(["put", "API_KEY", "oops"], true), 1);
+});
